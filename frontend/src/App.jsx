@@ -1,175 +1,326 @@
-import React, { useState, useEffect } from "react";
-
-const MOCK_STARS = [
-  { id: "KIC 2441161", name: "KIC 2441161", koi: "KOI-1201.01", disposition: "FALSE_POSITIVE", period: 3.42, depth: 1250, duration: 2.1, prob: 0.12, flux: [1, 0.99, 0.98, 0.99, 1, 1, 0.85, 0.70, 0.85, 1] },
-  { id: "KIC 2859299", name: "KIC 2859299", koi: "KOI-1402.01", disposition: "CONFIRMED", period: 6.88, depth: 4300, duration: 3.5, prob: 0.98, flux: [1, 1, 0.99, 0.95, 0.80, 0.50, 0.80, 0.95, 1] },
-  { id: "KIC 3732821", name: "KIC 3732821", koi: "KOI-2010.01", disposition: "CONFIRMED", period: 12.45, depth: 890, duration: 4.2, prob: 0.95, flux: [1, 0.99, 0.97, 0.90, 0.75, 0.90, 0.99, 1] },
-  { id: "KIC 7906882", name: "KIC 7906882", koi: "KOI-3112.01", disposition: "CANDIDATE", period: 5.12, depth: 2100, duration: 2.8, prob: 0.70, flux: [1, 0.99, 0.98, 0.92, 0.65, 0.92, 1] },
-  { id: "KIC 8410415", name: "KIC 8410415", koi: "KOI-4109.01", disposition: "CONFIRMED", period: 9.15, depth: 3100, duration: 3.1, prob: 0.92, flux: [1, 0.98, 0.95, 0.85, 0.60, 0.85, 0.98, 1] }
-];
+import React, { useCallback, useEffect, useState } from 'react';
+import { motion } from 'framer-motion';
+import {
+  ArrowDown,
+  Cpu,
+  Orbit,
+  Radar,
+  ShieldCheck,
+  Sparkles,
+  Telescope,
+} from 'lucide-react';
+import { KEPLER_TARGETS, DISPOSITION } from './data/keplerCatalog';
+import { checkBackendHealth, runLiveInference } from './services/inferenceApi';
+import ParticleMorphCanvas from './components/ParticleMorphCanvas';
+import HeaderTelemetryBar from './components/HeaderTelemetryBar';
+import CelestialSectorMap from './components/CelestialSectorMap';
+import TransitLightCurvePanel from './components/TransitLightCurvePanel';
+import AIVettingDrawer from './components/AIVettingDrawer';
+import MissionControlChatbot from './components/MissionControlChatbot';
 
 export default function App() {
-  const [selectedStar, setSelectedStar] = useState(MOCK_STARS[3]);
-  const [backendOnline, setBackendOnline] = useState(false);
-  const [inferenceResult, setInferenceResult] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [selectedTarget, setSelectedTarget] = useState(KEPLER_TARGETS[0]);
+  const [morphMode, setMorphMode] = useState('planet');
+  const [manualMorphLock, setManualMorphLock] = useState(false);
+  const [scrollProgress, setScrollProgress] = useState(0);
+  const [backendStatus, setBackendStatus] = useState({ online: false });
+  const [inferenceByTarget, setInferenceByTarget] = useState({});
+  const [isRunningInference, setIsRunningInference] = useState(false);
 
+  const [telemetrySettings, setTelemetrySettings] = useState({
+    timeScaleHours: 12,
+    energyFilter: 0.35,
+    fluxZoom: 1.0,
+    shaderBrightness: 0.75,
+  });
+
+  // Poll FastAPI backend health cleanly on mount and every 15s
   useEffect(() => {
-    fetch("http://127.0.0.1:8000/")
-      .then(res => res.json())
-      .then(() => setBackendOnline(true))
-      .catch(() => setBackendOnline(false));
+    let active = true;
+    const probe = async () => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1800);
+      const status = await checkBackendHealth(controller.signal);
+      clearTimeout(timeout);
+      if (active) setBackendStatus(status);
+    };
+    probe();
+    const id = setInterval(probe, 15000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
   }, []);
 
-  const runInference = async (star) => {
-    setSelectedStar(star);
-    setLoading(true);
-    try {
-      const payload = {
-        window_flux: Array(49).fill(0.999),
-        window_mask: Array(49).fill(1),
-        scalar_feats: [star.period, star.depth, star.duration],
-        period: star.period,
-        time0: 120.5,
-        duration: star.duration,
-        t_series: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        flux_series: star.flux
-      };
-      const res = await fetch("http://127.0.0.1:8000/predict", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      setInferenceResult(data);
-    } catch (err) {
-      setInferenceResult({
-        source: "local_fallback",
-        kic_id: star.id,
-        probability: star.prob,
-        ai_prediction: star.disposition,
-        astrophysical_vetting: { odd_even: "PASSED", secondary_eclipse: "PASSED", vetting_status: "PASSED" }
-      });
-    } finally {
-      setLoading(false);
-    }
+  // Scroll-reactive particle morphing unless manually locked
+  useEffect(() => {
+    const onScroll = () => {
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const progress = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+      setScrollProgress(progress);
+
+      if (!manualMorphLock) {
+        if (progress < 0.22) {
+          setMorphMode('planet');
+        } else if (progress < 0.52) {
+          setMorphMode('constellation');
+        } else if (progress < 0.8) {
+          setMorphMode('transit');
+        } else {
+          setMorphMode('starfield');
+        }
+      }
+    };
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, [manualMorphLock]);
+
+  const handleManualMorphChange = (mode) => {
+    setManualMorphLock(true);
+    setMorphMode(mode);
   };
 
-  const rawProb = inferenceResult?.ai_probability ?? inferenceResult?.probability ?? selectedStar?.prob ?? 0.70;
-  const probVal = rawProb <= 1 ? rawProb * 100 : rawProb;
+  const handleSelectTarget = useCallback((target) => {
+    setSelectedTarget(target);
+  }, []);
+
+  const handleRunInference = useCallback(async () => {
+    setIsRunningInference(true);
+    const result = await runLiveInference(selectedTarget);
+    setInferenceByTarget((prev) => ({
+      ...prev,
+      [selectedTarget.id]: result,
+    }));
+    setIsRunningInference(false);
+  }, [selectedTarget]);
+
+  // Auto-run initial inference for the default target once on load
+  useEffect(() => {
+    if (!inferenceByTarget[selectedTarget.id]) {
+      handleRunInference();
+    }
+  }, [selectedTarget.id, inferenceByTarget, handleRunInference]);
+
+  const handleJumpSection = (sectionId) => {
+    const el = document.getElementById(sectionId);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    if (sectionId === 'sector-map') setMorphMode('constellation');
+    if (sectionId === 'telemetry-lab' || sectionId === 'ai-vetting') setMorphMode('transit');
+    if (sectionId === 'hero') setMorphMode('planet');
+  };
+
+  const currentInference = inferenceByTarget[selectedTarget.id] || null;
+  const confirmedCount = KEPLER_TARGETS.filter((t) => t.disposition === DISPOSITION.CONFIRMED).length;
+  const candidateCount = KEPLER_TARGETS.filter((t) => t.disposition === DISPOSITION.CANDIDATE).length;
+  const fpCount = KEPLER_TARGETS.filter((t) => t.disposition === DISPOSITION.FALSE_POSITIVE).length;
 
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#07090e', color: '#f8fafc', fontFamily: 'system-ui, sans-serif', padding: '24px', boxSizing: 'border-box' }}>
-      
-      {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '16px', marginBottom: '32px', maxWidth: '1300px', margin: '0 auto 32px auto' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <div style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#00f2fe', boxShadow: '0 0 12px #00f2fe' }} />
-          <h1 style={{ fontSize: '20px', fontWeight: '800', background: 'linear-gradient(90deg, #00f2fe, #a855f7)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', margin: 0, letterSpacing: '1px' }}>
-            EXOPLANET FINDER // MISSION CONTROL
-          </h1>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: 'rgba(255,255,255,0.04)', padding: '8px 16px', borderRadius: '20px', border: '1px solid rgba(255,255,255,0.1)', fontSize: '12px' }}>
-          <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: backendOnline ? '#10b981' : '#f43f5e', boxShadow: backendOnline ? '0 0 8px #10b981' : 'none' }} />
-          <span style={{ color: '#cbd5e1', fontWeight: '600' }}>Backend: {backendOnline ? 'ONLINE (PyTorch + CUDA)' : 'OFFLINE'}</span>
-        </div>
-      </div>
+    <div className="relative min-h-screen bg-[#07090e] text-slate-100">
+      {/* Immersive Three.js Particle-Morphing Deep-Space Background */}
+      <ParticleMorphCanvas
+        morphMode={morphMode}
+        scrollProgress={scrollProgress}
+      />
 
-      {/* Main Grid Layout */}
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '24px', maxWidth: '1300px', margin: '0 auto' }}>
-        
-        {/* Left Panel: Celestial Map */}
-        <div style={{ backgroundColor: '#0c101d', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '20px', padding: '28px', minHeight: '480px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', boxShadow: '0 20px 40px rgba(0,0,0,0.5)' }}>
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-              <h2 style={{ fontSize: '14px', color: '#38bdf8', letterSpacing: '1.5px', margin: 0, fontWeight: '700' }}>CELESTIAL MAP // KEPLER SECTOR 4</h2>
-              <span style={{ fontSize: '11px', background: 'rgba(56,189,248,0.1)', color: '#38bdf8', padding: '4px 10px', borderRadius: '6px', border: '1px solid rgba(56,189,248,0.3)' }}>200 TARGETS LOADED</span>
+      {/* Top Mission Control Bar */}
+      <HeaderTelemetryBar
+        backendStatus={backendStatus}
+        morphMode={morphMode}
+        onChangeMorphMode={handleManualMorphChange}
+        selectedTarget={selectedTarget}
+        onJumpSection={handleJumpSection}
+      />
+
+      {/* Main Content Container */}
+      <main className="relative z-10 mx-auto max-w-[1600px] space-y-8 px-4 pb-24 pt-6 sm:px-6 lg:px-8">
+        {/* 1. CINEMATIC HERO COMMAND SECTION */}
+        <section
+          id="hero"
+          className="relative grid grid-cols-1 items-center gap-6 py-6 lg:grid-cols-12 lg:py-10"
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.55 }}
+            className="lg:col-span-7"
+          >
+            <div className="inline-flex items-center gap-2 rounded-none border border-[#00f2fe]/35 bg-[#00f2fe]/10 px-3.5 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.18em] text-[#00f2fe]">
+              <Radar className="h-3.5 w-3.5 animate-pulse" />
+              NASA Kepler Deep-Space Photometry · Live Neural Vetting
             </div>
-            <p style={{ fontSize: '12px', color: '#94a3b8', margin: 0 }}>Click any stellar target node below to inspect deep-learning telemetry and trigger AI inference.</p>
-          </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '12px', margin: '30px 0' }}>
-            {MOCK_STARS.map((star) => {
-              const isSelected = selectedStar?.id === star.id;
-              return (
-                <button
-                  key={star.id}
-                  onClick={() => runInference(star)}
-                  style={{
-                    backgroundColor: isSelected ? 'rgba(0, 242, 254, 0.15)' : 'rgba(255, 255, 255, 0.03)',
-                    border: isSelected ? '1px solid #00f2fe' : '1px solid rgba(255, 255, 255, 0.08)',
-                    borderRadius: '12px',
-                    padding: '16px 12px',
-                    color: '#fff',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    transition: 'all 0.2s',
-                    boxShadow: isSelected ? '0 0 15px rgba(0,242,254,0.3)' : 'none'
-                  }}
-                >
-                  <div style={{ fontSize: '10px', color: '#00f2fe', marginBottom: '4px', fontWeight: '700' }}>{star.koi.split('-')[0]}</div>
-                  <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#f8fafc' }}>{star.id}</div>
-                  <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '6px' }}>{star.period}d period</div>
-                </button>
-              );
-            })}
-          </div>
+            <h2 className="mt-4 text-3xl font-bold leading-[1.1] tracking-tight text-white sm:text-5xl">
+              Autonomous Exoplanet
+              <span className="block bg-gradient-to-r from-[#00f2fe] via-sky-300 to-[#a855f7] bg-clip-text text-transparent">
+                Transit Mission Control
+              </span>
+            </h2>
 
-          <div style={{ fontSize: '11px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '8px', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '16px' }}>
-            <span style={{ color: '#00f2fe' }}>●</span> Active Telemetry Stream: Ready (RA: 19.2° // DEC: +44.1°)
-          </div>
-        </div>
+            <p className="mt-4 max-w-2xl text-sm leading-relaxed text-slate-300 sm:text-base">
+              Inspect real Kepler Sector 4 light curves, manipulate real-time flux shaders, and dispatch
+              201-bin phase windows to a CUDA-accelerated Hybrid 1D CNN + MLP neural architecture
+              paired with our Robovetter-Lite astrophysical validation suite.
+            </p>
 
-        {/* Right Panel: Telemetry HUD */}
-        <div style={{ backgroundColor: '#0c101d', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '20px', padding: '28px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', boxShadow: '0 20px 40px rgba(0,0,0,0.5)' }}>
-          <div>
-            <h2 style={{ fontSize: '14px', color: '#c084fc', letterSpacing: '1.5px', marginBottom: '20px', fontWeight: '700' }}>📊 TARGET TELEMETRY HUD</h2>
+            {/* Hero Action Buttons */}
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => handleJumpSection('sector-map')}
+                className="flex items-center gap-2 rounded-none bg-gradient-to-r from-[#00f2fe] to-[#38bdf8] px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-950 shadow-glow-cyan transition hover:brightness-110"
+              >
+                <Telescope className="h-4 w-4" />
+                Explore Sector 4 Map
+              </button>
 
-            {selectedStar && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <div style={{ backgroundColor: 'rgba(255,255,255,0.03)', padding: '16px', borderRadius: '14px', border: '1px solid rgba(255,255,255,0.08)' }}>
-                  <div style={{ fontSize: '10px', color: '#38bdf8', letterSpacing: '1px' }}>SELECTED STELLAR TARGET</div>
-                  <div style={{ fontSize: '20px', fontWeight: '900', color: '#fff', marginTop: '4px' }}>{selectedStar.name}</div>
-                  <div style={{ fontSize: '12px', color: '#c084fc', marginTop: '4px', display: 'flex', justifyContent: 'space-between' }}>
-                    <span>{selectedStar.koi}</span>
-                    <span style={{ background: 'rgba(192,132,252,0.1)', padding: '2px 8px', borderRadius: '4px', border: '1px solid rgba(192,132,252,0.3)' }}>{selectedStar.disposition}</span>
-                  </div>
-                </div>
+              <button
+                type="button"
+                onClick={() => handleJumpSection('telemetry-lab')}
+                className="flex items-center gap-2 rounded-none border border-[#a855f7]/50 bg-[#a855f7]/15 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-purple-200 transition hover:bg-[#a855f7]/25"
+              >
+                <Cpu className="h-4 w-4" />
+                Launch Transit Vetting
+              </button>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-                  <div style={{ backgroundColor: 'rgba(255,255,255,0.03)', padding: '14px', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.08)' }}>
-                    <div style={{ fontSize: '10px', color: '#94a3b8' }}>ORBITAL PERIOD</div>
-                    <div style={{ fontSize: '15px', fontWeight: 'bold', marginTop: '4px' }}>{selectedStar.period} days</div>
-                  </div>
-                  <div style={{ backgroundColor: 'rgba(255,255,255,0.03)', padding: '14px', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.08)' }}>
-                    <div style={{ fontSize: '10px', color: '#94a3b8' }}>TRANSIT DEPTH</div>
-                    <div style={{ fontSize: '15px', fontWeight: 'bold', marginTop: '4px' }}>{selectedStar.depth} ppm</div>
-                  </div>
-                </div>
+              <span className="font-mono text-[11px] text-slate-400">
+                Tip: Move cursor or click background to lens stardust
+              </span>
+            </div>
+          </motion.div>
 
-                <div style={{ backgroundColor: 'rgba(0, 242, 254, 0.04)', border: '1px solid rgba(0, 242, 254, 0.25)', padding: '18px', borderRadius: '14px' }}>
-                  <div style={{ fontSize: '11px', fontWeight: 'bold', color: '#00f2fe', marginBottom: '8px', display: 'flex', justifyContent: 'space-between' }}>
-                    <span>HYBRID CNN + ROBOTVETTER</span>
-                    {loading && <span>Running AI...</span>}
-                  </div>
-                  <div style={{ fontSize: '30px', fontWeight: '900', color: '#fff' }}>
-                    {probVal.toFixed(1)}% <span style={{ fontSize: '11px', fontWeight: 'normal', color: '#94a3b8' }}>Confidence</span>
-                  </div>
-                  <div style={{ fontSize: '12px', color: '#cbd5e1', marginTop: '10px', display: 'flex', justifyContent: 'space-between', borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '10px' }}>
-                    <span>Vetting Status:</span>
-                    <span style={{ color: '#10b981', fontWeight: 'bold' }}>{inferenceResult?.astrophysical_vetting?.vetting_status || 'PASSED'}</span>
-                  </div>
-                </div>
+          {/* Right Hero Live Target Telemetry Card */}
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.55, delay: 0.1 }}
+            className="glass-panel-cyan rounded-none p-5 lg:col-span-5"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+              <div className="flex items-center gap-2">
+                <Orbit className="h-4 w-4 text-[#00f2fe]" />
+                <span className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Locked Target Telemetry
+                </span>
               </div>
-            )}
-          </div>
+              <span className="rounded-none border border-[#00f2fe]/35 bg-[#00f2fe]/10 px-2.5 py-0.5 font-mono text-[10px] text-[#00f2fe]">
+                {selectedTarget.koi}
+              </span>
+            </div>
 
-          <div style={{ fontSize: '10px', color: '#64748b', textAlign: 'center', borderTop: '1px solid rgba(255,255,258,0.08)', paddingTop: '16px', letterSpacing: '0.5px' }}>
-            EXOPLANET FINDER v1.0 // NASA KEPLER MISSION PIPELINE
+            <div className="mt-4 flex items-baseline justify-between gap-2">
+              <div>
+                <h3 className="text-2xl font-bold text-white">{selectedTarget.name}</h3>
+                <p className="font-mono text-xs text-slate-400">{selectedTarget.sector}</p>
+              </div>
+              <span
+                className={`rounded-none border px-2.5 py-1 font-mono text-[11px] font-semibold ${
+                  selectedTarget.disposition === DISPOSITION.CONFIRMED
+                    ? 'border-[#00f2fe]/40 bg-[#00f2fe]/15 text-[#00f2fe]'
+                    : selectedTarget.disposition === DISPOSITION.CANDIDATE
+                    ? 'border-[#a855f7]/40 bg-[#a855f7]/15 text-purple-300'
+                    : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                }`}
+              >
+                {selectedTarget.disposition}
+              </span>
+            </div>
+
+            <p className="mt-3 text-xs leading-relaxed text-slate-300">{selectedTarget.notes}</p>
+
+            <div className="mt-4 grid grid-cols-3 gap-2.5 font-mono">
+              <div className="rounded-none border border-slate-800/90 bg-slate-950/70 p-2.5">
+                <span className="block text-[9px] uppercase text-slate-500">Teff / Spec</span>
+                <span className="text-xs font-bold text-amber-300">
+                  {selectedTarget.teff}K · {selectedTarget.spectralType}
+                </span>
+              </div>
+              <div className="rounded-none border border-slate-800/90 bg-slate-950/70 p-2.5">
+                <span className="block text-[9px] uppercase text-slate-500">Kepler Mag</span>
+                <span className="text-xs font-bold text-white">Kp {selectedTarget.kepmag}</span>
+              </div>
+              <div className="rounded-none border border-slate-800/90 bg-slate-950/70 p-2.5">
+                <span className="block text-[9px] uppercase text-slate-500">Planet Radius</span>
+                <span className="text-xs font-bold text-[#00f2fe]">
+                  {selectedTarget.planetRadius ? `${selectedTarget.planetRadius} R⊕` : 'EB / N/A'}
+                </span>
+              </div>
+            </div>
+
+            {/* Mission Summary Pill Strip */}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 font-mono text-[11px] text-slate-400">
+              <span>Sector Catalog: {KEPLER_TARGETS.length} KOIs</span>
+              <span className="text-[#00f2fe]">{confirmedCount} Confirmed</span>
+              <span className="text-purple-300">{candidateCount} Candidates</span>
+              <span className="text-rose-300">{fpCount} False Pos</span>
+            </div>
+          </motion.div>
+        </section>
+
+        {/* Scroll Indicator */}
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={() => handleJumpSection('sector-map')}
+            className="flex items-center gap-2 rounded-none border border-slate-800 bg-slate-950/70 px-4 py-1.5 font-mono text-[11px] text-slate-400 transition hover:border-[#00f2fe]/40 hover:text-[#00f2fe]"
+          >
+            <ArrowDown className="h-3.5 w-3.5 animate-bounce text-[#00f2fe]" />
+            <span>Scroll to morph particle constellation into Sector 4 Matrix</span>
+          </button>
+        </div>
+
+        {/* 2. INTERACTIVE CELESTIAL SECTOR MAP (WITH IN-BOX 3D FORMATION ZOOM) */}
+        <CelestialSectorMap
+          targets={KEPLER_TARGETS}
+          selectedTarget={selectedTarget}
+          onSelectTarget={handleSelectTarget}
+          onJumpTelemetry={() => handleJumpSection('telemetry-lab')}
+        />
+
+        {/* 3 & 4. PHASED TRANSIT LIGHT-CURVE TELEMETRY + AUTONOMOUS AI VETTING PANEL */}
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+          <div className="xl:col-span-8">
+            <TransitLightCurvePanel
+              target={selectedTarget}
+              telemetrySettings={telemetrySettings}
+              onUpdateSettings={setTelemetrySettings}
+            />
+          </div>
+          <div className="xl:col-span-4">
+            <AIVettingDrawer
+              target={selectedTarget}
+              inferenceResult={currentInference}
+              isRunning={isRunningInference}
+              onRunInference={handleRunInference}
+            />
           </div>
         </div>
 
-      </div>
+        {/* Footer Telemetry Signature */}
+        <footer className="glass-panel flex flex-col items-center justify-between gap-3 rounded-none px-5 py-4 font-mono text-[11px] text-slate-400 sm:flex-row">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-[#00f2fe]" />
+            <span>TRANSITIQ · NASA KEPLER SECTOR 4 TELEMETRY &amp; ROBOVETTER-LITE</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="flex items-center gap-1 text-purple-300">
+              <Sparkles className="h-3.5 w-3.5" />
+              Hybrid 1D CNN + MLP
+            </span>
+            <span>·</span>
+            <span>RA 18h50m–19h55m / Dec +37°–+52°</span>
+          </div>
+        </footer>
+      </main>
+
+      {/* 5. INTEGRATED CASUAL AI CHATBOT COMPANION */}
+      <MissionControlChatbot
+        selectedTarget={selectedTarget}
+        inferenceResult={currentInference}
+        telemetrySettings={telemetrySettings}
+      />
     </div>
   );
 }
